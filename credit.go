@@ -98,6 +98,9 @@ func handlePayWithCredit(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !requireAdult(w, r.Context(), uid) {
+		return
+	}
 	var body struct {
 		MatchId string `json:"matchId"`
 	}
@@ -178,9 +181,8 @@ func handlePayWithCredit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if email != "" {
-		date, _ := match["Date"].(string)
-		address, _ := match["Address"].(string)
-		if err := sendConfirmationEmail(name, email, date, address); err != nil {
+		when, where := matchDetails(match)
+		if err := sendConfirmationEmail(name, email, when, where); err != nil {
 			log.Printf("Error sending email: %v", err)
 		}
 	}

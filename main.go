@@ -55,6 +55,7 @@ func main() {
 	http.HandleFunc("/remove-from-match", handleRemoveFromMatch)
 	http.HandleFunc("/pay-with-credit", handlePayWithCredit)
 	http.HandleFunc("/balance", handleBalance)
+	http.HandleFunc("/delete-account", handleDeleteAccount)
 
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -89,6 +90,9 @@ func handlePaymentSheet(w http.ResponseWriter, r *http.Request) {
 
 	uid, ok := requireUser(w, r)
 	if !ok {
+		return
+	}
+	if !requireAdult(w, r.Context(), uid) {
 		return
 	}
 
@@ -167,6 +171,8 @@ func handlePaymentSheet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The email shows the match as saved, not as the app describes it.
+	when, where := matchDetails(matchDoc.Data())
 	piparams := &stripe.PaymentIntentParams{
 		Amount:   stripe.Int64(amount),
 		Currency: stripe.String(string(stripe.CurrencyUSD)),
@@ -179,8 +185,8 @@ func handlePaymentSheet(w http.ResponseWriter, r *http.Request) {
 			"userId": uid,
 			"matchId": body.MatchId,
 			"name": body.Name,
-			"matchDate": body.MatchDate,
-			"location": body.Location,
+			"matchDate": when,
+			"location": where,
 		},
 	}
 	
