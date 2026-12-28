@@ -22,6 +22,7 @@ import (
 
 	"cloud.google.com/go/firestore"
 	firebase "firebase.google.com/go/v4"
+	"firebase.google.com/go/v4/auth"
 	resend "github.com/resend/resend-go/v3"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc/codes"
@@ -29,6 +30,8 @@ import (
 )
 
 var firestoreClient *firestore.Client
+
+var authClient *auth.Client
 
 var errAlreadyCanceled = errors.New("booking already cancelled")
 
@@ -60,15 +63,36 @@ func main() {
 	log.Fatal(http.ListenAndServe(":"+port, nil))
 }
 
+// requireUser returns the Firebase user ID from the request's ID token. It
+// answers 401 and returns false when the token is missing or invalid.
+func requireUser(w http.ResponseWriter, r *http.Request) (string, bool) {
+	idToken, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !found || idToken == "" {
+		http.Error(w, "Sign in required", http.StatusUnauthorized)
+		return "", false
+	}
+	token, err := authClient.VerifyIDToken(r.Context(), idToken)
+	if err != nil {
+		log.Printf("Invalid ID token: %v", err)
+		http.Error(w, "Sign in required", http.StatusUnauthorized)
+		return "", false
+	}
+	return token.UID, true
+}
+
 func handlePaymentSheet(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
+	uid, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
+
 	var body struct {
 		Email     string  `json:"email"`
-		UserId    string  `json:"userId"`
 		MatchId    string `json:"matchId"`
 		Name      string  `json:"name"`
 		MatchDate string  `json:"matchDate"`
@@ -137,7 +161,7 @@ func handlePaymentSheet(w http.ResponseWriter, r *http.Request) {
 		},
 		Metadata: map[string]string{
 			"email": body.Email,
-			"userId": body.UserId,
+			"userId": uid,
 			"matchId": body.MatchId,
 			"name": body.Name,
 			"matchDate": body.MatchDate,
@@ -243,9 +267,13 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	uid, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
+
 	var body struct {
 		MatchId   string `json:"matchId"`
-		UserId    string `json:"userId"`
 		IntentId  string `json:"intentId"`
 	}
 
@@ -275,7 +303,7 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	paymentData := paymentRecordDoc.Data()
-	if paymentData["userId"] != body.UserId || paymentData["matchId"] != body.MatchId || paymentData["paymentIntentID"] != body.IntentId {
+	if paymentData["userId"] != uid || paymentData["matchId"] != body.MatchId || paymentData["paymentIntentID"] != body.IntentId {
 		http.Error(w, "Payment record does not match provided credentials", http.StatusBadRequest)
 		return
 	}
@@ -330,7 +358,7 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 			return errAlreadyCanceled
 		}
 
-		balanceRef := firestoreClient.Collection("UserBalance").Doc(body.UserId)
+		balanceRef := firestoreClient.Collection("UserBalance").Doc(uid)
 		balanceDoc, err := tx.Get(balanceRef)
 		if err != nil && status.Code(err) != codes.NotFound {
 			fmt.Println("Error getting user balance besides not finding it", err)
@@ -352,7 +380,7 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if err := tx.Set(balanceRef, map[string]interface{}{
-			"userId":  body.UserId,
+			"userId":  uid,
 			"balance": newBalance,
 		}, firestore.MergeAll); err != nil {
 			fmt.Println("Can't create UserBalance record", err)
@@ -398,6 +426,10 @@ func initFirestore(ctx context.Context) (*firestore.Client, error) {
     }
 
     app, err := firebase.NewApp(ctx, conf, sa)
+    if err != nil {
+        return nil, err
+    }
+    authClient, err = app.Auth(ctx)
     if err != nil {
         return nil, err
     }
