@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,7 +19,31 @@ var (
 	errAlreadyBooked  = errors.New("you already have a spot in this match")
 	errNotEnough      = errors.New("not enough app credit")
 	errNotOpenToBook  = errors.New("this match is not open for booking")
+	errMatchFull      = errors.New("this match is full")
 )
+
+// activeBookings selects the bookings that currently hold a spot in a match.
+func activeBookings(matchId string) firestore.Query {
+	return firestoreClient.Collection("paymentRecords").
+		Where("matchId", "==", matchId).
+		Where("isCanceled", "==", false)
+}
+
+// checkSpot reports whether this player can still take a spot. The app saves
+// Players as text; without a valid number there is no limit.
+func checkSpot(match map[string]interface{}, bookings []*firestore.DocumentSnapshot, uid string) error {
+	for _, booking := range bookings {
+		if booking.Data()["userId"] == uid {
+			return errAlreadyBooked
+		}
+	}
+	text, _ := match["Players"].(string)
+	spots, err := strconv.Atoi(strings.TrimSpace(text))
+	if err == nil && spots > 0 && len(bookings) >= spots {
+		return errMatchFull
+	}
+	return nil
+}
 
 func writeJSON(w http.ResponseWriter, value interface{}) {
 	w.Header().Set("Content-Type", "application/json")
@@ -107,15 +132,12 @@ func handlePayWithCredit(w http.ResponseWriter, r *http.Request) {
 			return errNotOpenToBook
 		}
 
-		existing, err := tx.Documents(records.
-			Where("userId", "==", uid).
-			Where("matchId", "==", body.MatchId).
-			Where("isCanceled", "==", false)).GetAll()
+		bookings, err := tx.Documents(activeBookings(body.MatchId)).GetAll()
 		if err != nil {
 			return err
 		}
-		if len(existing) > 0 {
-			return errAlreadyBooked
+		if err := checkSpot(match, bookings, uid); err != nil {
+			return err
 		}
 
 		balance, err := readBalance(tx.Get(balanceRef))
@@ -145,7 +167,7 @@ func handlePayWithCredit(w http.ResponseWriter, r *http.Request) {
 			"balance": balance - amount,
 		}, firestore.MergeAll)
 	})
-	if errors.Is(err, errAlreadyBooked) || errors.Is(err, errNotEnough) || errors.Is(err, errNotOpenToBook) {
+	if errors.Is(err, errAlreadyBooked) || errors.Is(err, errMatchFull) || errors.Is(err, errNotEnough) || errors.Is(err, errNotOpenToBook) {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}

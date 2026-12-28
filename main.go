@@ -125,6 +125,16 @@ func handlePaymentSheet(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Match is cancelled", http.StatusConflict)
 		return
 	}
+	bookings, err := activeBookings(body.MatchId).Documents(r.Context()).GetAll()
+	if err != nil {
+		log.Printf("Error reading bookings of %s: %v", body.MatchId, err)
+		http.Error(w, "Failed to read match", http.StatusInternalServerError)
+		return
+	}
+	if err := checkSpot(matchDoc.Data(), bookings, uid); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
 	amount, err := feeToCents(matchDoc.Data()["Fee"])
 	if err != nil {
 		log.Printf("Bad fee on match %s: %v", body.MatchId, err)
@@ -447,8 +457,8 @@ func isCanceledMatch(match map[string]interface{}) bool {
 }
 
 // saveOrderToFirestore records a paid booking once; Stripe can send the same
-// event again. If the match was cancelled or deleted in the meantime, the money
-// goes to the player's app credit. It reports whether a new spot was confirmed.
+// event again. If the match was cancelled, deleted or filled in the meantime, the
+// money goes to the player's app credit. It reports whether a new spot was confirmed.
 func saveOrderToFirestore(ctx context.Context, userId string, matchId string, email string, name string, amount int64, timestamp time.Time, paymentIntentID string) (bool, error) {
 	recordRef := firestoreClient.Collection("paymentRecords").Doc(paymentIntentID)
 	matchRef := firestoreClient.Collection("Grounds").Doc(matchId)
@@ -471,6 +481,14 @@ func saveOrderToFirestore(ctx context.Context, userId string, matchId string, em
 			return err
 		}
 		canceled := status.Code(err) == codes.NotFound || isCanceledMatch(matchDoc.Data())
+		if !canceled {
+			bookings, err := tx.Documents(activeBookings(matchId)).GetAll()
+			if err != nil {
+				return err
+			}
+			// Two players can pay for the last spot at once.
+			canceled = checkSpot(matchDoc.Data(), bookings, userId) != nil
+		}
 
 		if err := tx.Create(recordRef, map[string]interface{}{
 			"userId":          userId,
