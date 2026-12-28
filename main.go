@@ -518,12 +518,21 @@ func saveOrderToFirestore(ctx context.Context, userId string, matchId string, em
 	return confirmed, err
 }
 
+// emailSender is the "From" of every email. Set RESEND_FROM once a domain is
+// verified in Resend; the resend.dev address only works for testing.
+func emailSender() string {
+    if from := os.Getenv("RESEND_FROM"); from != "" {
+        return from
+    }
+    return "GolFinder <onboarding@resend.dev>"
+}
+
 func sendConfirmationEmail(name string, to string, date string, location string) error {
 	apiKey := os.Getenv("RESEND_API_KEY")
 	client := resend.NewClient(apiKey)
 
 	params := &resend.SendEmailRequest{
-		From:    "Acme <onboarding@resend.dev>",
+		From:    emailSender(),
 		To:      []string{to},
 		Subject: "🎉 Tu partido ha sido confirmado",
 		Html: fmt.Sprintf(`
@@ -550,7 +559,7 @@ func sendCancellationEmail(name string, to string, date string, location string)
 	client := resend.NewClient(apiKey)
 
 	params := &resend.SendEmailRequest{
-		From:    "Acme <onboarding@resend.dev>",
+		From:    emailSender(),
 		To:      []string{to},
 		Subject: "❌ Tu cancelación ha sido procesada",
 		Html: fmt.Sprintf(`
