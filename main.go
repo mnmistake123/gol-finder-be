@@ -54,6 +54,8 @@ func main() {
 	http.HandleFunc("/payment-sheet", handlePaymentSheet)
 	http.HandleFunc("/comfirmation-web-hook", handleStripeWebhook)
 	http.HandleFunc("/remove-from-match", handleRemoveFromMatch)
+	http.HandleFunc("/pay-with-credit", handlePayWithCredit)
+	http.HandleFunc("/balance", handleBalance)
 
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -284,14 +286,8 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 
 	ctx := context.Background()
 
-	pi, err := paymentintent.Get(body.IntentId, nil)
-	if err != nil {
-		http.Error(w, "Payment intent not found", http.StatusNotFound)
-		return
-	}
-
-	if pi.Status != stripe.PaymentIntentStatusSucceeded {
-		http.Error(w, "Payment was not successful", http.StatusBadRequest)
+	if body.IntentId == "" || strings.Contains(body.IntentId, "/") {
+		http.Error(w, "Invalid payment id", http.StatusBadRequest)
 		return
 	}
 
@@ -305,6 +301,12 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 	paymentData := paymentRecordDoc.Data()
 	if paymentData["userId"] != uid || paymentData["matchId"] != body.MatchId || paymentData["paymentIntentID"] != body.IntentId {
 		http.Error(w, "Payment record does not match provided credentials", http.StatusBadRequest)
+		return
+	}
+
+	amount, hasAmount := paymentData["amount"].(int64)
+	if confirmed, _ := paymentData["isComfirmed"].(bool); !confirmed || !hasAmount {
+		http.Error(w, "Payment was not successful", http.StatusBadRequest)
 		return
 	}
 
@@ -337,15 +339,13 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	customerEmail := pi.Metadata["email"]
-	customerName := pi.Metadata["name"]
-	matchDate := pi.Metadata["matchDate"]
-	matchLocation := pi.Metadata["location"]
-
+	customerEmail, _ := paymentData["email"].(string)
+	customerName, _ := paymentData["displayName"].(string)
 	if customerEmail == "" {
-		http.Error(w, "Email not found in payment intent", http.StatusBadRequest)
-		return
+		customerName, customerEmail = userContact(ctx, uid)
 	}
+	matchDate, _ := matchData["Date"].(string)
+	matchLocation, _ := matchData["Address"].(string)
 
 	err = firestoreClient.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		// Re-read inside the transaction so a booking can only be credited once,
@@ -370,7 +370,7 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 			currentBalance = balanceDoc.Data()["balance"].(int64)
 		}
 
-		newBalance := currentBalance + pi.Amount
+		newBalance := currentBalance + amount
 
 		if err := tx.Update(paymentRecordRef, []firestore.Update{
 			{Path: "isCanceled", Value: true},
@@ -405,15 +405,17 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 
 	// Sent after the commit: transactions can be retried, and an email failure
 	// must not undo a cancellation.
-	if err := sendCancellationEmail(customerName, customerEmail, matchDate, matchLocation); err != nil {
-		fmt.Println("Can't send Cancellation Email", err)
+	if customerEmail != "" {
+		if err := sendCancellationEmail(customerName, customerEmail, matchDate, matchLocation); err != nil {
+			fmt.Println("Can't send Cancellation Email", err)
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{
 		"success": "true",
 		"message": "Successfully removed from match",
-		"balance": fmt.Sprintf("%d", pi.Amount),
+		"balance": fmt.Sprintf("%d", amount),
 	})
 }
 

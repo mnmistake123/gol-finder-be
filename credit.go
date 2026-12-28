@@ -1,0 +1,166 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"cloud.google.com/go/firestore"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+var (
+	errAlreadyBooked  = errors.New("you already have a spot in this match")
+	errNotEnough      = errors.New("not enough app credit")
+	errNotOpenToBook  = errors.New("this match is not open for booking")
+)
+
+func writeJSON(w http.ResponseWriter, value interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(value)
+}
+
+// readBalance returns the player's app credit in cents.
+func readBalance(doc *firestore.DocumentSnapshot, err error) (int64, error) {
+	if status.Code(err) == codes.NotFound {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	balance, _ := doc.Data()["balance"].(int64)
+	return balance, nil
+}
+
+// userContact looks up the name and email used for booking emails.
+func userContact(ctx context.Context, uid string) (name string, email string) {
+	doc, err := firestoreClient.Collection("Users").Doc(uid).Get(ctx)
+	if err != nil {
+		log.Printf("Can't read user %s: %v", uid, err)
+		return "", ""
+	}
+	name, _ = doc.Data()["name"].(string)
+	email, _ = doc.Data()["email"].(string)
+	return name, email
+}
+
+func handleBalance(w http.ResponseWriter, r *http.Request) {
+	uid, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
+	balance, err := readBalance(firestoreClient.Collection("UserBalance").Doc(uid).Get(r.Context()))
+	if err != nil {
+		log.Printf("Can't read balance of %s: %v", uid, err)
+		http.Error(w, "Failed to read balance", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]int64{"balance": balance})
+}
+
+// handlePayWithCredit books a match that the player's credit covers in full.
+func handlePayWithCredit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	uid, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		MatchId string `json:"matchId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.MatchId == "" || strings.Contains(body.MatchId, "/") {
+		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+
+	ctx := r.Context()
+	name, email := userContact(ctx, uid)
+	records := firestoreClient.Collection("paymentRecords")
+	recordRef := records.Doc("credit_" + records.NewDoc().ID)
+	matchRef := firestoreClient.Collection("Grounds").Doc(body.MatchId)
+	balanceRef := firestoreClient.Collection("UserBalance").Doc(uid)
+	var match map[string]interface{}
+
+	err := firestoreClient.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		matchDoc, err := tx.Get(matchRef)
+		if status.Code(err) == codes.NotFound {
+			return errNotOpenToBook
+		}
+		if err != nil {
+			return err
+		}
+		match = matchDoc.Data()
+		start, ok := match["GameTimestamp"].(time.Time)
+		if !ok || time.Now().After(start) || isCanceledMatch(match) {
+			return errNotOpenToBook
+		}
+		amount, err := feeToCents(match["Fee"])
+		if err != nil {
+			return errNotOpenToBook
+		}
+
+		existing, err := tx.Documents(records.
+			Where("userId", "==", uid).
+			Where("matchId", "==", body.MatchId).
+			Where("isCanceled", "==", false)).GetAll()
+		if err != nil {
+			return err
+		}
+		if len(existing) > 0 {
+			return errAlreadyBooked
+		}
+
+		balance, err := readBalance(tx.Get(balanceRef))
+		if err != nil {
+			return err
+		}
+		if balance < amount {
+			return errNotEnough
+		}
+
+		if err := tx.Create(recordRef, map[string]interface{}{
+			"userId":          uid,
+			"matchId":         body.MatchId,
+			"email":           email,
+			"displayName":     name,
+			"amount":          amount,
+			"timestamp":       time.Now(),
+			"paymentIntentID": recordRef.ID,
+			"paymentMethod":   "credit",
+			"isComfirmed":     true,
+			"isCanceled":      false,
+		}); err != nil {
+			return err
+		}
+		return tx.Set(balanceRef, map[string]interface{}{
+			"userId":  uid,
+			"balance": balance - amount,
+		}, firestore.MergeAll)
+	})
+	if errors.Is(err, errAlreadyBooked) || errors.Is(err, errNotEnough) || errors.Is(err, errNotOpenToBook) {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	if err != nil {
+		log.Printf("Credit payment failed: %v", err)
+		http.Error(w, "Failed to pay with credit", http.StatusInternalServerError)
+		return
+	}
+
+	if email != "" {
+		date, _ := match["Date"].(string)
+		address, _ := match["Address"].(string)
+		if err := sendConfirmationEmail(name, email, date, address); err != nil {
+			log.Printf("Error sending email: %v", err)
+		}
+	}
+	writeJSON(w, map[string]bool{"success": true})
+}
