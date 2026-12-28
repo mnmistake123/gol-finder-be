@@ -95,6 +95,10 @@ func handlePaymentSheet(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Failed to read match", http.StatusInternalServerError)
 		return
 	}
+	if isCanceledMatch(matchDoc.Data()) {
+		http.Error(w, "Match is cancelled", http.StatusConflict)
+		return
+	}
 	amount, err := feeToCents(matchDoc.Data()["Fee"])
 	if err != nil {
 		log.Printf("Bad fee on match %s: %v", body.MatchId, err)
@@ -215,18 +219,18 @@ func handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 
 		ctx := context.Background()
 	
-		err = saveOrderToFirestore(ctx, userId, matchId, paymentIntent.Amount, timestamp, paymentIntent.ID)
+		confirmed, err := saveOrderToFirestore(ctx, userId, matchId, customerEmail, customerName, paymentIntent.Amount, timestamp, paymentIntent.ID)
 		if err != nil {
 			fmt.Println("Error saving order to Firestore:", err)
 			http.Error(w, "Database error", http.StatusInternalServerError)
 			return
 		}
 
-		err = sendConfirmationEmail(customerName, customerEmail, matchDate, matchLocation)
-		if err != nil {
-			fmt.Println("Error sending email:", err)
-			http.Error(w, "Email error", http.StatusInternalServerError)
-			return
+		// The booking is saved, so an email failure is only logged.
+		if confirmed {
+			if err := sendConfirmationEmail(customerName, customerEmail, matchDate, matchLocation); err != nil {
+				fmt.Println("Error sending email:", err)
+			}
 		}
 	}
 
@@ -400,19 +404,64 @@ func initFirestore(ctx context.Context) (*firestore.Client, error) {
     return app.Firestore(ctx)
 }
 
-func saveOrderToFirestore(ctx context.Context, userId string, matchId string, amount int64, timestamp time.Time, paymentIntentID string) error {
-	order := map[string]interface{}{
-		"userId":            userId,
-		"matchId":           matchId,
-		"amount":            amount,
-		"timestamp":         timestamp,
-		"paymentIntentID":   paymentIntentID,
-		"isComfirmed":       true,
-		"isCanceled":        false,
+func isCanceledMatch(match map[string]interface{}) bool {
+	state, ok := match["status"].(string)
+	if !ok {
+		state, _ = match["Status"].(string)
 	}
+	return state == "Canceled"
+}
 
-	_, err := firestoreClient.Collection("paymentRecords").Doc(paymentIntentID).Set(ctx, order)
-	return err
+// saveOrderToFirestore records a paid booking once; Stripe can send the same
+// event again. If the match was cancelled or deleted in the meantime, the money
+// goes to the player's app credit. It reports whether a new spot was confirmed.
+func saveOrderToFirestore(ctx context.Context, userId string, matchId string, email string, name string, amount int64, timestamp time.Time, paymentIntentID string) (bool, error) {
+	recordRef := firestoreClient.Collection("paymentRecords").Doc(paymentIntentID)
+	matchRef := firestoreClient.Collection("Grounds").Doc(matchId)
+	balanceRef := firestoreClient.Collection("UserBalance").Doc(userId)
+	confirmed := false
+
+	err := firestoreClient.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		confirmed = false
+
+		_, err := tx.Get(recordRef)
+		if err == nil {
+			return nil // already recorded
+		}
+		if status.Code(err) != codes.NotFound {
+			return err
+		}
+
+		matchDoc, err := tx.Get(matchRef)
+		if err != nil && status.Code(err) != codes.NotFound {
+			return err
+		}
+		canceled := status.Code(err) == codes.NotFound || isCanceledMatch(matchDoc.Data())
+
+		if err := tx.Create(recordRef, map[string]interface{}{
+			"userId":          userId,
+			"matchId":         matchId,
+			"email":           email,
+			"displayName":     name,
+			"amount":          amount,
+			"timestamp":       timestamp,
+			"paymentIntentID": paymentIntentID,
+			"isComfirmed":     true,
+			"isCanceled":      canceled,
+		}); err != nil {
+			return err
+		}
+
+		if canceled {
+			return tx.Set(balanceRef, map[string]interface{}{
+				"userId":  userId,
+				"balance": firestore.Increment(amount),
+			}, firestore.MergeAll)
+		}
+		confirmed = true
+		return nil
+	})
+	return confirmed, err
 }
 
 func sendConfirmationEmail(name string, to string, date string, location string) error {
