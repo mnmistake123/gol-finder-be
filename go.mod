@@ -7,7 +7,6 @@ require (
 	firebase.google.com/go/v4 v4.20.0
 	github.com/resend/resend-go/v3 v3.7.0
 	github.com/stripe/stripe-go/v75 v75.11.0
-	google.golang.org/api v0.285.0
 	google.golang.org/grpc v1.81.1
 )
 
@@ -57,6 +56,7 @@ require (
 	golang.org/x/sys v0.46.0 // indirect
 	golang.org/x/text v0.38.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
+	google.golang.org/api v0.285.0 // indirect
 	google.golang.org/appengine/v2 v2.0.6 // indirect
 	google.golang.org/genproto v0.0.0-20260511170946-3700d4141b60 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20260511170946-3700d4141b60 // indirect

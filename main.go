@@ -24,7 +24,6 @@ import (
 	firebase "firebase.google.com/go/v4"
 	"firebase.google.com/go/v4/auth"
 	resend "github.com/resend/resend-go/v3"
-	"google.golang.org/api/option"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -123,6 +122,10 @@ func handlePaymentSheet(w http.ResponseWriter, r *http.Request) {
 	}
 	if isCanceledMatch(matchDoc.Data()) {
 		http.Error(w, "Match is cancelled", http.StatusConflict)
+		return
+	}
+	if start, ok := matchDoc.Data()["GameTimestamp"].(time.Time); !ok || time.Now().After(start) {
+		http.Error(w, "This match already started", http.StatusConflict)
 		return
 	}
 	bookings, err := activeBookings(body.MatchId).Documents(r.Context()).GetAll()
@@ -430,14 +433,13 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func initFirestore(ctx context.Context) (*firestore.Client, error) {
-    credsJSON := os.Getenv("GOOGLE_APPLICATION_CREDENTIALS_JSON")
-    sa := option.WithCredentialsJSON([]byte(credsJSON))
-
+    // Credentials come from the environment: the service account on Cloud Run,
+    // or `gcloud auth application-default login` on a developer's machine.
     conf := &firebase.Config{
         ProjectID: os.Getenv("FIREBASE_PROJECT_ID"),
     }
 
-    app, err := firebase.NewApp(ctx, conf, sa)
+    app, err := firebase.NewApp(ctx, conf)
     if err != nil {
         return nil, err
     }
