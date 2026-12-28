@@ -1,0 +1,34 @@
+# Secrets
+.env
+.env.*
+!.env.example
+env-vars.yaml
+env-vars.yml
+*-key.json
+*serviceAccount*.json
+*service-account*.json
+*firebase-adminsdk*.json
+application_default_credentials.json
+*.pem
+*.key
+
+# Build output
+/out
+/server
+/bin/
+*.exe
+*.test
+*.so
+*.dylib
+
+# Test and profiling output
+*.out
+*.prof
+coverage.*
+
+# Logs, editors, OS
+*.log
+.vscode/
+.idea/
+*.swp
+.DS_Store

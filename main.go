@@ -3,27 +3,34 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
 	"io/ioutil"
+	"log"
+	"math"
 	"net/http"
 	"os"
+	"strconv"
+	"strings"
 	"time"
+
 	"github.com/stripe/stripe-go/v75"
 	"github.com/stripe/stripe-go/v75/customer"
 	"github.com/stripe/stripe-go/v75/ephemeralkey"
 	"github.com/stripe/stripe-go/v75/paymentintent"
 	"github.com/stripe/stripe-go/v75/webhook"
 
-	resend "github.com/resend/resend-go/v3"
 	"cloud.google.com/go/firestore"
 	firebase "firebase.google.com/go/v4"
+	resend "github.com/resend/resend-go/v3"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
 var firestoreClient *firestore.Client
+
+var errAlreadyCanceled = errors.New("booking already cancelled")
 
 func main() {
 	ctx := context.Background()
@@ -73,6 +80,28 @@ func handlePaymentSheet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The price comes from the match in Firestore, never from the app.
+	if body.MatchId == "" || strings.Contains(body.MatchId, "/") {
+		http.Error(w, "Invalid match id", http.StatusBadRequest)
+		return
+	}
+	matchDoc, err := firestoreClient.Collection("Grounds").Doc(body.MatchId).Get(r.Context())
+	if status.Code(err) == codes.NotFound {
+		http.Error(w, "Match not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		log.Printf("Error reading match %s: %v", body.MatchId, err)
+		http.Error(w, "Failed to read match", http.StatusInternalServerError)
+		return
+	}
+	amount, err := feeToCents(matchDoc.Data()["Fee"])
+	if err != nil {
+		log.Printf("Bad fee on match %s: %v", body.MatchId, err)
+		http.Error(w, "Match has no valid fee", http.StatusUnprocessableEntity)
+		return
+	}
+
 	cparams := &stripe.CustomerParams{
 		Email: stripe.String(body.Email),
 		Name:  stripe.String(body.Name),
@@ -96,7 +125,7 @@ func handlePaymentSheet(w http.ResponseWriter, r *http.Request) {
 	}
 
 	piparams := &stripe.PaymentIntentParams{
-		Amount:   stripe.Int64(103),
+		Amount:   stripe.Int64(amount),
 		Currency: stripe.String(string(stripe.CurrencyUSD)),
 		Customer: stripe.String(c.ID),
 		AutomaticPaymentMethods: &stripe.PaymentIntentAutomaticPaymentMethodsParams{
@@ -132,6 +161,24 @@ func handlePaymentSheet(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
+}
+
+// feeToCents converts the Fee string saved by the app (USD, such as "3",
+// "2.50" or "1,000.00") into cents.
+func feeToCents(fee interface{}) (int64, error) {
+	text, ok := fee.(string)
+	if !ok {
+		return 0, fmt.Errorf("fee is %T, expected string", fee)
+	}
+	value, err := strconv.ParseFloat(strings.ReplaceAll(text, ",", ""), 64)
+	if err != nil {
+		return 0, err
+	}
+	cents := math.Round(value * 100)
+	if !(cents > 0 && cents <= 99999999) {
+		return 0, fmt.Errorf("fee %q out of range", text)
+	}
+	return int64(cents), nil
 }
 
 func handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
@@ -269,6 +316,16 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err = firestoreClient.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		// Re-read inside the transaction so a booking can only be credited once,
+		// even if two cancel requests arrive at the same time.
+		recordDoc, err := tx.Get(paymentRecordRef)
+		if err != nil {
+			return err
+		}
+		if canceled, _ := recordDoc.Data()["isCanceled"].(bool); canceled {
+			return errAlreadyCanceled
+		}
+
 		balanceRef := firestoreClient.Collection("UserBalance").Doc(body.UserId)
 		balanceDoc, err := tx.Get(balanceRef)
 		if err != nil && status.Code(err) != codes.NotFound {
@@ -298,17 +355,26 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 
-		if err := sendCancellationEmail(customerName, customerEmail, matchDate, matchLocation); err != nil {
-			fmt.Println("Can't send Cancellation Email", err)
-			return err
-		}
-
 		return nil
 	})
+	if errors.Is(err, errAlreadyCanceled) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success": false,
+			"error":   "This booking was already cancelled",
+		})
+		return
+	}
 	if err != nil {
 		fmt.Println("Error in transaction:", err)
 		http.Error(w, "Failed to process cancellation", http.StatusInternalServerError)
 		return
+	}
+
+	// Sent after the commit: transactions can be retried, and an email failure
+	// must not undo a cancellation.
+	if err := sendCancellationEmail(customerName, customerEmail, matchDate, matchLocation); err != nil {
+		fmt.Println("Can't send Cancellation Email", err)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
