@@ -39,6 +39,16 @@ func moneyOwner(record map[string]interface{}) string {
 	return uid
 }
 
+// freeToLeave reports whether a player still gets the credit at once in the
+// late window, because the host moved the match after that spot was paid. The
+// tellMovedMatch function of the app's repository saves both times.
+func freeToLeave(match, record map[string]interface{}, now time.Time) bool {
+	moved, isMoved := match["movedAt"].(time.Time)
+	until, hasLimit := match["freeUntil"].(time.Time)
+	paid, isPaid := record["timestamp"].(time.Time)
+	return isMoved && hasLimit && isPaid && paid.Before(moved) && now.Before(until)
+}
+
 // pendingCredit selects the bookings of players who left late.
 func pendingCredit(matchId string) firestore.Query {
 	return firestoreClient.Collection("paymentRecords").

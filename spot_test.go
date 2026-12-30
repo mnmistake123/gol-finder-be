@@ -233,6 +233,45 @@ func TestLeaving(t *testing.T) {
 	started.playing(1)
 }
 
+func TestLeavingAMatchThatTheHostMoved(t *testing.T) {
+	w := newWorld(t, "5", 5*time.Hour)
+	w.pay("ana", "luis", "eva")
+	leave := func(name string, acceptLate bool) (int, string) {
+		return w.call(handleRemoveFromMatch, name, map[string]interface{}{
+			"matchId": w.match, "intentId": w.id("pi_" + name), "acceptLate": acceptLate})
+	}
+	moved := func(freeFor time.Duration) {
+		w.set("Grounds/"+w.match, map[string]interface{}{
+			"status": "Active", "Players": "5", "Fee": "3", "GameTimestamp": time.Now().Add(5 * time.Hour),
+			"movedAt": time.Now(), "freeUntil": time.Now().Add(freeFor)})
+	}
+	moved(2 * time.Hour)
+	w.pay("sol") // already knew the new time
+
+	code, text := leave("ana", false)
+	w.expect(code, text, 200, "Successfully")
+	w.credit("ana", 300)
+	// An older app says that it accepts the late rule. It is not used here.
+	code, text = leave("luis", true)
+	w.expect(code, text, 200, "Successfully")
+	w.credit("luis", 300)
+	code, text = leave("luis", true)
+	w.expect(code, text, 200, "already cancelled")
+	w.credit("luis", 300)
+
+	code, text = leave("sol", false)
+	w.expect(code, text, 200, "at least 24 hours")
+	code, text = leave("sol", true)
+	w.expect(code, text, 200, `"credit":"pending"`)
+	w.credit("sol", 0)
+
+	moved(-time.Minute) // the time to leave is over
+	code, text = leave("eva", false)
+	w.expect(code, text, 200, "at least 24 hours")
+	w.credit("eva", 0)
+	w.playing(1)
+}
+
 func TestComingBackAfterLeavingLate(t *testing.T) {
 	w := newWorld(t, "3", 5*time.Hour)
 	w.pay("ana", "luis", "eva")

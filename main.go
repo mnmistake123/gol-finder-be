@@ -360,7 +360,7 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 	// Somebody else paid this spot and passed it on, so the credit is theirs.
 	passed := moneyOwner(paymentData) != uid
 	now := time.Now()
-	if now.After(gameTimestamp.Add(-lateWindow)) {
+	if now.After(gameTimestamp.Add(-lateWindow)) && !freeToLeave(matchData, paymentData, now) {
 		if !body.AcceptLate {
 			writeJSON(w, map[string]interface{}{
 				"success": false,
