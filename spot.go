@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"log"
 	"net/http"
 	"sort"
 	"strings"
@@ -88,7 +87,7 @@ func repay(tx *firestore.Transaction, records []*firestore.DocumentSnapshot) err
 		amount, _ := record.Data()["amount"].(int64)
 		owner := moneyOwner(record.Data())
 		if owner == "" || amount <= 0 {
-			log.Printf("Booking %s has no user or amount to credit", record.Ref.ID)
+			logFailure("booking has no player or amount to credit", nil, "payment", record.Ref.ID)
 			continue
 		}
 		if err := addCredit(tx, owner, amount); err != nil {
@@ -181,17 +180,17 @@ func validId(id string) bool {
 
 // spotError answers a refusal by a rule with its text, and anything else with
 // a plain failure. It reports whether there was an error.
-func spotError(w http.ResponseWriter, err error) bool {
+func spotError(w http.ResponseWriter, err error, details ...any) bool {
 	if err == nil {
 		return false
 	}
 	for _, rule := range []error{errAlreadyBooked, errMatchFull, errNotOpenToBook, errNoSpot, errSpotGone, errStarted} {
 		if errors.Is(err, rule) {
-			http.Error(w, err.Error(), http.StatusConflict)
+			refuse(w, err, details...)
 			return true
 		}
 	}
-	log.Printf("Spot request failed: %v", err)
+	logFailure("can't change the spot", err, details...)
 	http.Error(w, "Failed to change the spot", http.StatusInternalServerError)
 	return true
 }
@@ -210,9 +209,10 @@ func handleRejoinMatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid match id", http.StatusBadRequest)
 		return
 	}
-	if spotError(w, rejoin(r.Context(), uid, body.MatchId)) {
+	if spotError(w, rejoin(r.Context(), uid, body.MatchId), "match", body.MatchId, "player", uid) {
 		return
 	}
+	logEvent("came back after leaving late", "match", body.MatchId, "player", uid)
 	writeJSON(w, map[string]bool{"success": true})
 }
 
@@ -261,9 +261,10 @@ func handleShareSpot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token, err := shareSpot(r.Context(), uid, body.MatchId, body.Stop)
-	if spotError(w, err) {
+	if spotError(w, err, "match", body.MatchId, "player", uid) {
 		return
 	}
+	logEvent("link to pass a spot", "match", body.MatchId, "player", uid, "stopped", body.Stop)
 	writeJSON(w, map[string]string{"token": token})
 }
 
@@ -312,9 +313,10 @@ func handleClaimSpot(w http.ResponseWriter, r *http.Request) {
 	}
 	name, email := userContact(r.Context(), uid)
 	before, match, err := claimSpot(r.Context(), uid, name, email, body.Token)
-	if spotError(w, err) {
+	if spotError(w, err, "player", uid) {
 		return
 	}
+	logEvent("spot passed", "match", before["matchId"], "from", before["userId"], "player", uid, "payment", before["paymentIntentID"], "payer", moneyOwner(before))
 
 	// The spot is saved, so an email failure is only logged.
 	when, where := matchDetails(match)
@@ -372,6 +374,7 @@ func claimSpot(ctx context.Context, uid string, name string, email string, token
 func noticeRepaid(ctx context.Context, match map[string]interface{}, records []*firestore.DocumentSnapshot) {
 	for _, record := range records {
 		data := record.Data()
+		logEvent("late leaver got credit", "match", data["matchId"], "player", data["userId"], "payment", record.Ref.ID, "payer", moneyOwner(data), "cents", data["amount"])
 		payer, _ := data["paidBy"].(string)
 		if payer != "" {
 			data["displayName"], data["email"] = userContact(ctx, payer)

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -74,7 +73,7 @@ func readBalance(doc *firestore.DocumentSnapshot, err error) (int64, error) {
 func userContact(ctx context.Context, uid string) (name string, email string) {
 	doc, err := firestoreClient.Collection("Users").Doc(uid).Get(ctx)
 	if err != nil {
-		log.Printf("Can't read user %s: %v", uid, err)
+		logFailure("can't read player", err, "player", uid)
 		return "", ""
 	}
 	name, _ = doc.Data()["name"].(string)
@@ -89,7 +88,7 @@ func handleBalance(w http.ResponseWriter, r *http.Request) {
 	}
 	balance, err := readBalance(firestoreClient.Collection("UserBalance").Doc(uid).Get(r.Context()))
 	if err != nil {
-		log.Printf("Can't read balance of %s: %v", uid, err)
+		logFailure("can't read credit", err, "player", uid)
 		http.Error(w, "Failed to read balance", http.StatusInternalServerError)
 		return
 	}
@@ -125,6 +124,7 @@ func handlePayWithCredit(w http.ResponseWriter, r *http.Request) {
 	balanceRef := firestoreClient.Collection("UserBalance").Doc(uid)
 	var match map[string]interface{}
 	var due []*firestore.DocumentSnapshot
+	var paid int64
 
 	err := firestoreClient.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		matchDoc, err := tx.Get(matchRef)
@@ -168,6 +168,7 @@ func handlePayWithCredit(w http.ResponseWriter, r *http.Request) {
 		if balance < amount {
 			return errNotEnough
 		}
+		paid = amount
 
 		if err := tx.Create(recordRef, map[string]interface{}{
 			"userId":          uid,
@@ -192,15 +193,16 @@ func handlePayWithCredit(w http.ResponseWriter, r *http.Request) {
 		return repay(tx, due)
 	})
 	if errors.Is(err, errAlreadyBooked) || errors.Is(err, errMatchFull) || errors.Is(err, errNotEnough) || errors.Is(err, errNotOpenToBook) || errors.Is(err, errAlreadyPaid) {
-		http.Error(w, err.Error(), http.StatusConflict)
+		refuse(w, err, "match", body.MatchId, "player", uid)
 		return
 	}
 	if err != nil {
-		log.Printf("Credit payment failed: %v", err)
+		logFailure("can't pay with credit", err, "match", body.MatchId, "player", uid)
 		http.Error(w, "Failed to pay with credit", http.StatusInternalServerError)
 		return
 	}
 
+	logEvent("credit payment booked", "match", body.MatchId, "player", uid, "payment", recordRef.ID, "cents", paid)
 	noticeRepaid(ctx, match, due)
 	when, where := matchDetails(match)
 	sendEmail(confirmedEmail(), email, name, body.MatchId, when, where)

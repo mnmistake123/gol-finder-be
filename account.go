@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -34,7 +33,7 @@ func isAdult(birthDate string, now time.Time) bool {
 func requireAdult(w http.ResponseWriter, ctx context.Context, uid string) bool {
 	doc, err := firestoreClient.Collection("UserPrivate").Doc(uid).Get(ctx)
 	if err != nil && status.Code(err) != codes.NotFound {
-		log.Printf("Can't read profile of %s: %v", uid, err)
+		logFailure("can't read profile", err, "player", uid)
 		http.Error(w, "Failed to read profile", http.StatusInternalServerError)
 		return false
 	}
@@ -74,14 +73,15 @@ func handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	err := deleteAccount(ctx, uid)
 	if errors.Is(err, errUpcomingMatches) {
-		http.Error(w, err.Error(), http.StatusConflict)
+		refuse(w, err, "player", uid)
 		return
 	}
 	if err != nil {
-		log.Printf("Can't delete account %s: %v", uid, err)
+		logFailure("can't delete account", err, "player", uid)
 		http.Error(w, "Failed to delete account", http.StatusInternalServerError)
 		return
 	}
+	logEvent("account deleted", "player", uid)
 	writeJSON(w, map[string]bool{"success": true})
 }
 

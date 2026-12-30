@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
-	"log"
 	"net/mail"
 	"net/url"
 	"os"
@@ -218,7 +217,7 @@ func sendEmail(e email, to, name, matchId, when, where string) {
 		err = deliver(to, e.Subject, html)
 	}
 	if err != nil {
-		log.Printf("Error sending email: %v", err)
+		logFailure("email not sent", err, "match", matchId, "subject", e.Subject)
 	}
 }
 
@@ -241,7 +240,7 @@ func emailSender() string {
 	if from := os.Getenv("RESEND_FROM"); from != "" {
 		parsed, err := mail.ParseAddress(from)
 		if err != nil {
-			log.Printf("RESEND_FROM is not an email address: %v", err)
+			logFailure("RESEND_FROM is not an email address", err)
 			return from
 		}
 		address = parsed.Address

@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/ioutil"
-	"log"
+	"log/slog"
 	"math"
 	"net/http"
 	"os"
@@ -39,7 +39,8 @@ func main() {
 	var err error
 	firestoreClient, err = initFirestore(ctx)
 	if err != nil {
-		log.Fatalf("Failed to initialize Firestore: %v", err)
+		logFailure("can't connect to Firestore", err)
+		os.Exit(1)
 	}
 	defer firestoreClient.Close()
 
@@ -63,8 +64,13 @@ func main() {
 	if port == "" {
 		port = "8080"
 	}
-	fmt.Println("Server running on port", port)
-	log.Fatal(http.ListenAndServe(":"+port, nil))
+	logEvent("server running", "port", port)
+	server := http.Server{
+		Addr:     ":" + port,
+		ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelError),
+	}
+	logFailure("server stopped", server.ListenAndServe())
+	os.Exit(1)
 }
 
 // requireUser returns the Firebase user ID from the request's ID token. It
@@ -77,7 +83,7 @@ func requireUser(w http.ResponseWriter, r *http.Request) (string, bool) {
 	}
 	token, err := authClient.VerifyIDToken(r.Context(), idToken)
 	if err != nil {
-		log.Printf("Invalid ID token: %v", err)
+		logger.Warn("invalid sign-in", "error", errorText(err))
 		http.Error(w, "Sign in required", http.StatusUnauthorized)
 		return "", false
 	}
@@ -122,41 +128,41 @@ func handlePaymentSheet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		log.Printf("Error reading match %s: %v", body.MatchId, err)
+		logFailure("can't read match", err, "match", body.MatchId, "player", uid)
 		http.Error(w, "Failed to read match", http.StatusInternalServerError)
 		return
 	}
 	if isCanceledMatch(matchDoc.Data()) {
-		http.Error(w, "Match is cancelled", http.StatusConflict)
+		refuse(w, errors.New("Match is cancelled"), "match", body.MatchId, "player", uid)
 		return
 	}
 	if start, ok := matchDoc.Data()["GameTimestamp"].(time.Time); !ok || time.Now().After(start) {
-		http.Error(w, "This match already started", http.StatusConflict)
+		refuse(w, errStarted, "match", body.MatchId, "player", uid)
 		return
 	}
 	bookings, err := activeBookings(body.MatchId).Documents(r.Context()).GetAll()
 	if err != nil {
-		log.Printf("Error reading bookings of %s: %v", body.MatchId, err)
+		logFailure("can't read bookings", err, "match", body.MatchId, "player", uid)
 		http.Error(w, "Failed to read match", http.StatusInternalServerError)
 		return
 	}
 	if err := checkSpot(matchDoc.Data(), bookings, uid); err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
+		refuse(w, err, "match", body.MatchId, "player", uid)
 		return
 	}
 	pending, err := pendingCredit(body.MatchId).Documents(r.Context()).GetAll()
 	if err != nil {
-		log.Printf("Error reading late leavers of %s: %v", body.MatchId, err)
+		logFailure("can't read late leavers", err, "match", body.MatchId, "player", uid)
 		http.Error(w, "Failed to read match", http.StatusInternalServerError)
 		return
 	}
 	if ownRecord(pending, uid) != nil {
-		http.Error(w, errAlreadyPaid.Error(), http.StatusConflict)
+		refuse(w, errAlreadyPaid, "match", body.MatchId, "player", uid)
 		return
 	}
 	amount, err := feeToCents(matchDoc.Data()["Fee"])
 	if err != nil {
-		log.Printf("Bad fee on match %s: %v", body.MatchId, err)
+		logFailure("match has no valid fee", err, "match", body.MatchId, "player", uid)
 		http.Error(w, "Match has no valid fee", http.StatusUnprocessableEntity)
 		return
 	}
@@ -168,6 +174,7 @@ func handlePaymentSheet(w http.ResponseWriter, r *http.Request) {
 
 	c, err := customer.New(cparams)
 	if err != nil {
+		logFailure("Stripe didn't create the customer", err, "match", body.MatchId, "player", uid)
 		http.Error(w, "Failed to create customer", http.StatusInternalServerError)
 		return
 	}
@@ -179,6 +186,7 @@ func handlePaymentSheet(w http.ResponseWriter, r *http.Request) {
 
 	ek, err := ephemeralkey.New(ekparams)
 	if err != nil {
+		logFailure("Stripe didn't create the key for the app", err, "match", body.MatchId, "player", uid)
 		http.Error(w, "Failed to create ephemeral key", http.StatusInternalServerError)
 		return
 	}
@@ -204,9 +212,11 @@ func handlePaymentSheet(w http.ResponseWriter, r *http.Request) {
 	
 	pi, err := paymentintent.New(piparams)
 	if err != nil {
+		logFailure("Stripe didn't create the payment", err, "match", body.MatchId, "player", uid)
 		http.Error(w, "Failed to create payment intent", http.StatusInternalServerError)
 		return
 	}
+	logEvent("card payment started", "match", body.MatchId, "player", uid, "payment", pi.ID, "cents", amount)
 
 	resp := struct {
 		PaymentIntent  string `json:"paymentIntent"`
@@ -253,7 +263,12 @@ func handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 
 	event, err := webhook.ConstructEvent(payload, r.Header.Get("Stripe-Signature"), os.Getenv("STRIPE_WEBHOOK_SECRET"))
 	if err != nil {
-		log.Printf("Webhook error: %v", err)
+		if r.Header.Get("Stripe-Signature") == "" {
+			logger.Warn("call without Stripe's signature")
+		} else {
+			// Most likely a wrong STRIPE_WEBHOOK_SECRET: paid spots are not saved.
+			logFailure("Stripe's signature is not valid", err)
+		}
 		http.Error(w, "Signature error", http.StatusBadRequest)
 		return
 	}
@@ -261,6 +276,7 @@ func handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 	if event.Type == "payment_intent.succeeded" {
 		var paymentIntent stripe.PaymentIntent
 		if err := json.Unmarshal(event.Data.Raw, &paymentIntent); err != nil {
+			logFailure("can't read Stripe's payment", err, "event", event.ID)
 			http.Error(w, "Error parsing payment intent", http.StatusBadRequest)
 			return
 		}
@@ -278,7 +294,7 @@ func handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 	
 		confirmed, err := saveOrderToFirestore(ctx, userId, matchId, customerEmail, customerName, paymentIntent.Amount, timestamp, paymentIntent.ID)
 		if err != nil {
-			fmt.Println("Error saving order to Firestore:", err)
+			logFailure("card payment not saved, Stripe will try again", err, "match", matchId, "player", userId, "payment", paymentIntent.ID, "cents", paymentIntent.Amount)
 			http.Error(w, "Database error", http.StatusInternalServerError)
 			return
 		}
@@ -326,6 +342,9 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 	paymentRecordRef := firestoreClient.Collection("paymentRecords").Doc(body.IntentId)
 	paymentRecordDoc, err := paymentRecordRef.Get(ctx)
 	if err != nil {
+		if status.Code(err) != codes.NotFound {
+			logFailure("can't read booking", err, "match", body.MatchId, "player", uid, "payment", body.IntentId)
+		}
 		http.Error(w, "Payment record not found", http.StatusNotFound)
 		return
 	}
@@ -344,7 +363,7 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 
 	groundDoc, err := firestoreClient.Collection("Grounds").Doc(body.MatchId).Get(ctx)
 	if err != nil {
-		log.Printf("Match not found %v", err)
+		logFailure("can't read the match of a booking", err, "match", body.MatchId, "player", uid, "payment", body.IntentId)
 		http.Error(w, "Match not found", http.StatusNotFound)
 		return
 	}
@@ -352,7 +371,7 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 	matchData := groundDoc.Data()
 	gameTimestamp, ok := matchData["GameTimestamp"].(time.Time)
 	if !ok {
-		log.Printf("Invalid match data timestamp %v", gameTimestamp)
+		logFailure("match has no valid date", nil, "match", body.MatchId, "player", uid)
 		http.Error(w, "Invalid match data timestamp", http.StatusInternalServerError)
 		return
 	}
@@ -373,9 +392,10 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, map[string]interface{}{"success": false, "error": "This booking was already cancelled"})
 			return
 		}
-		if spotError(w, err) {
+		if spotError(w, err, "match", body.MatchId, "player", uid, "payment", body.IntentId) {
 			return
 		}
+		logEvent("left late, credit pending", "match", body.MatchId, "player", uid, "payment", body.IntentId, "payer", moneyOwner(paymentData), "cents", amount)
 		sendNotice(leftLateEmail(passed), paymentData, matchData)
 		writeJSON(w, map[string]interface{}{"success": true, "credit": "pending"})
 		return
@@ -417,10 +437,12 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		fmt.Println("Error in transaction:", err)
+		logFailure("can't save that a player left", err, "match", body.MatchId, "player", uid, "payment", body.IntentId)
 		http.Error(w, "Failed to process cancellation", http.StatusInternalServerError)
 		return
 	}
+
+	logEvent("left with credit", "match", body.MatchId, "player", uid, "payment", body.IntentId, "payer", moneyOwner(paymentData), "cents", amount)
 
 	// Sent after the commit: transactions can be retried, and an email failure
 	// must not undo a cancellation.
@@ -472,17 +494,20 @@ func saveOrderToFirestore(ctx context.Context, userId string, matchId string, em
 	matchRef := firestoreClient.Collection("Grounds").Doc(matchId)
 	balanceRef := firestoreClient.Collection("UserBalance").Doc(userId)
 	confirmed := false
+	repeated := false
 	var refused error // why this payment got no spot
 	var match map[string]interface{}
 	var due []*firestore.DocumentSnapshot
 
 	err := firestoreClient.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		confirmed = false
+		repeated = false
 		refused = nil
 		due = nil
 
 		_, err := tx.Get(recordRef)
 		if err == nil {
+			repeated = true
 			return nil // already recorded
 		}
 		if status.Code(err) != codes.NotFound {
@@ -536,6 +561,15 @@ func saveOrderToFirestore(ctx context.Context, userId string, matchId string, em
 		return repay(tx, due)
 	})
 	if err == nil {
+		details := []any{"match", matchId, "player", userId, "payment", paymentIntentID, "cents", amount}
+		switch {
+		case repeated:
+			logEvent("card payment already saved", details...)
+		case refused != nil:
+			logEvent("card payment became credit", append(details, "reason", refused.Error())...)
+		default:
+			logEvent("card payment booked", details...)
+		}
 		noticeRepaid(ctx, match, due)
 		if refused != nil {
 			when, where := matchDetails(match)
