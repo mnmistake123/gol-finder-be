@@ -54,6 +54,9 @@ func main() {
 	http.HandleFunc("/comfirmation-web-hook", handleStripeWebhook)
 	http.HandleFunc("/remove-from-match", handleRemoveFromMatch)
 	http.HandleFunc("/pay-with-credit", handlePayWithCredit)
+	http.HandleFunc("/rejoin-match", handleRejoinMatch)
+	http.HandleFunc("/share-spot", handleShareSpot)
+	http.HandleFunc("/claim-spot", handleClaimSpot)
 	http.HandleFunc("/balance", handleBalance)
 	http.HandleFunc("/delete-account", handleDeleteAccount)
 
@@ -140,6 +143,16 @@ func handlePaymentSheet(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := checkSpot(matchDoc.Data(), bookings, uid); err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	pending, err := pendingCredit(body.MatchId).Documents(r.Context()).GetAll()
+	if err != nil {
+		log.Printf("Error reading late leavers of %s: %v", body.MatchId, err)
+		http.Error(w, "Failed to read match", http.StatusInternalServerError)
+		return
+	}
+	if ownRecord(pending, uid) != nil {
+		http.Error(w, errAlreadyPaid.Error(), http.StatusConflict)
 		return
 	}
 	amount, err := feeToCents(matchDoc.Data()["Fee"])
@@ -296,6 +309,9 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		MatchId   string `json:"matchId"`
 		IntentId  string `json:"intentId"`
+		// The player saw that leaving late may not give the payment back.
+		// Older versions of the app don't send it, so they are refused.
+		AcceptLate bool `json:"acceptLate"`
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -345,16 +361,25 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := time.Now()
-	oneDayBefore := gameTimestamp.Add(-24 * time.Hour)
-	if now.After(oneDayBefore) {
-		log.Printf("24 hours thing %v", oneDayBefore)
-		
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"success": false,
-			"error":   "Cancellation must be done at least 24 hours before the game",
-		})
+	if now.After(gameTimestamp.Add(-lateWindow)) {
+		if !body.AcceptLate {
+			writeJSON(w, map[string]interface{}{
+				"success": false,
+				"error":   "Cancellation must be done at least 24 hours before the game",
+			})
+			return
+		}
+		err := leaveLate(ctx, paymentRecordRef, uid, body.MatchId)
+		if errors.Is(err, errAlreadyCanceled) {
+			writeJSON(w, map[string]interface{}{"success": false, "error": "This booking was already cancelled"})
+			return
+		}
+		if spotError(w, err) {
+			return
+		}
+		sendNotice(paymentData, matchData, "Saliste del partido",
+			"Tu cupo quedó libre. Si el partido se llena o se cancela, tu pago vuelve como saldo en la app. Si se juega sin llenarse, no se devuelve.")
+		writeJSON(w, map[string]interface{}{"success": true, "credit": "pending"})
 		return
 	}
 
@@ -373,40 +398,18 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		if canceled, _ := recordDoc.Data()["isCanceled"].(bool); canceled {
+		// The spot may have been passed on a moment ago.
+		if canceled, _ := recordDoc.Data()["isCanceled"].(bool); canceled || recordDoc.Data()["userId"] != uid {
 			return errAlreadyCanceled
 		}
 
-		balanceRef := firestoreClient.Collection("UserBalance").Doc(uid)
-		balanceDoc, err := tx.Get(balanceRef)
-		if err != nil && status.Code(err) != codes.NotFound {
-			fmt.Println("Error getting user balance besides not finding it", err)
-			return err
-		}
-
-		var currentBalance int64 = 0
-		if err == nil {
-			currentBalance = balanceDoc.Data()["balance"].(int64)
-		}
-
-		newBalance := currentBalance + amount
-
 		if err := tx.Update(paymentRecordRef, []firestore.Update{
 			{Path: "isCanceled", Value: true},
+			{Path: "passToken", Value: firestore.Delete},
 		}); err != nil {
-			fmt.Println("Can't update is Canceled field", err)
 			return err
 		}
-
-		if err := tx.Set(balanceRef, map[string]interface{}{
-			"userId":  uid,
-			"balance": newBalance,
-		}, firestore.MergeAll); err != nil {
-			fmt.Println("Can't create UserBalance record", err)
-			return err
-		}
-
-		return nil
+		return addCredit(tx, moneyOwner(recordDoc.Data()), amount)
 	})
 	if errors.Is(err, errAlreadyCanceled) {
 		w.Header().Set("Content-Type", "application/json")
@@ -472,9 +475,12 @@ func saveOrderToFirestore(ctx context.Context, userId string, matchId string, em
 	matchRef := firestoreClient.Collection("Grounds").Doc(matchId)
 	balanceRef := firestoreClient.Collection("UserBalance").Doc(userId)
 	confirmed := false
+	var match map[string]interface{}
+	var due []*firestore.DocumentSnapshot
 
 	err := firestoreClient.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		confirmed = false
+		due = nil
 
 		_, err := tx.Get(recordRef)
 		if err == nil {
@@ -495,7 +501,15 @@ func saveOrderToFirestore(ctx context.Context, userId string, matchId string, em
 				return err
 			}
 			// Two players can pay for the last spot at once.
-			canceled = checkSpot(matchDoc.Data(), bookings, userId) != nil
+			match = matchDoc.Data()
+			canceled = checkSpot(match, bookings, userId) != nil
+			if !canceled {
+				pending, err := tx.Documents(pendingCredit(matchId)).GetAll()
+				if err != nil {
+					return err
+				}
+				due = repaid(match, len(bookings)+1, pending)
+			}
 		}
 
 		if err := tx.Create(recordRef, map[string]interface{}{
@@ -519,8 +533,11 @@ func saveOrderToFirestore(ctx context.Context, userId string, matchId string, em
 			}, firestore.MergeAll)
 		}
 		confirmed = true
-		return nil
+		return repay(tx, due)
 	})
+	if err == nil {
+		noticeRepaid(ctx, match, due)
+	}
 	return confirmed, err
 }
 

@@ -37,12 +37,20 @@ func checkSpot(match map[string]interface{}, bookings []*firestore.DocumentSnaps
 			return errAlreadyBooked
 		}
 	}
-	text, _ := match["Players"].(string)
-	spots, err := strconv.Atoi(strings.TrimSpace(text))
-	if err == nil && spots > 0 && len(bookings) >= spots {
+	if spots := spotsOf(match); spots > 0 && len(bookings) >= spots {
 		return errMatchFull
 	}
 	return nil
+}
+
+// spotsOf is how many players fit in a match, or 0 when there is no limit.
+func spotsOf(match map[string]interface{}) int {
+	text, _ := match["Players"].(string)
+	spots, err := strconv.Atoi(strings.TrimSpace(text))
+	if err != nil || spots < 0 {
+		return 0
+	}
+	return spots
 }
 
 func writeJSON(w http.ResponseWriter, value interface{}) {
@@ -116,6 +124,7 @@ func handlePayWithCredit(w http.ResponseWriter, r *http.Request) {
 	matchRef := firestoreClient.Collection("Grounds").Doc(body.MatchId)
 	balanceRef := firestoreClient.Collection("UserBalance").Doc(uid)
 	var match map[string]interface{}
+	var due []*firestore.DocumentSnapshot
 
 	err := firestoreClient.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		matchDoc, err := tx.Get(matchRef)
@@ -143,6 +152,15 @@ func handlePayWithCredit(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 
+		pending, err := tx.Documents(pendingCredit(body.MatchId)).GetAll()
+		if err != nil {
+			return err
+		}
+		if ownRecord(pending, uid) != nil {
+			return errAlreadyPaid
+		}
+		due = repaid(match, len(bookings)+1, pending)
+
 		balance, err := readBalance(tx.Get(balanceRef))
 		if err != nil {
 			return err
@@ -165,12 +183,15 @@ func handlePayWithCredit(w http.ResponseWriter, r *http.Request) {
 		}); err != nil {
 			return err
 		}
-		return tx.Set(balanceRef, map[string]interface{}{
+		if err := tx.Set(balanceRef, map[string]interface{}{
 			"userId":  uid,
 			"balance": balance - amount,
-		}, firestore.MergeAll)
+		}, firestore.MergeAll); err != nil {
+			return err
+		}
+		return repay(tx, due)
 	})
-	if errors.Is(err, errAlreadyBooked) || errors.Is(err, errMatchFull) || errors.Is(err, errNotEnough) || errors.Is(err, errNotOpenToBook) {
+	if errors.Is(err, errAlreadyBooked) || errors.Is(err, errMatchFull) || errors.Is(err, errNotEnough) || errors.Is(err, errNotOpenToBook) || errors.Is(err, errAlreadyPaid) {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
@@ -180,6 +201,7 @@ func handlePayWithCredit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	noticeRepaid(ctx, match, due)
 	if email != "" {
 		when, where := matchDetails(match)
 		if err := sendConfirmationEmail(name, email, when, where); err != nil {
