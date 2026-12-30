@@ -40,6 +40,14 @@ func TestEmailTexts(t *testing.T) {
 			[]string{"Otra persona pagó el cupo que dejaste libre.", back}, []string{"que pasaste"}},
 		"10-pago-volvio-cupo-pasado": {repaidEmail(true), "Tu pago volvió como saldo",
 			[]string{"El cupo que pasaste quedó libre y otra persona lo pagó.", back}, []string{"dejaste"}},
+		"18-salio-tu-invitado": {guestLeftEmail(), "Tu pago volvió como saldo",
+			[]string{"La persona que tomó el cupo que pasaste salió del partido.", back}, []string{"Ver el partido"}},
+		"19-sin-cupo-lleno": {noSpotEmail(errMatchFull), "No pudimos reservar tu cupo",
+			[]string{"El partido se llenó antes de que llegara tu pago.", back}, []string{"canceló", "Ver el partido"}},
+		"20-sin-cupo-cancelado": {noSpotEmail(errNotOpenToBook), "No pudimos reservar tu cupo",
+			[]string{"El partido se canceló antes de que llegara tu pago.", back}, []string{"llenó"}},
+		"21-pago-dos-veces": {noSpotEmail(errAlreadyBooked), "Tu segundo pago quedó como saldo",
+			[]string{"Ya tenías un cupo en este partido y lo mantienes.", back}, []string{"No pudimos"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			page, err := test.email.page("Ana Pérez", "m1", dateText(testStart), "Cancha La Floresta, Av. Coruña y Toledo")
@@ -192,7 +200,7 @@ func TestWhoGetsWhichEmail(t *testing.T) {
 	pass("ana", "leo")
 	expect("leo: ¡Yaf, juguemos! El cupo es tuyo (guest)", "ana: Tu cupo ya tiene dueño (owner)")
 	leave("leo")
-	expect("leo: Saliste del partido (guest)")
+	expect("leo: Saliste del partido (guest)", "ana: Tu pago volvió como saldo (owner)")
 
 	move(true)
 	pay("ana")
@@ -204,4 +212,24 @@ func TestWhoGetsWhichEmail(t *testing.T) {
 	sent = nil
 	w.pay("sol") // fills the match, so the payment of Ana comes back
 	expect("ana: Tu pago volvió como saldo (owner)")
+
+	// Payments by card that arrive too late. Stripe can tell the same one twice.
+	card := func(name, payment string) {
+		t.Helper()
+		confirmed, err := saveOrderToFirestore(w.ctx, w.id(name), w.match, w.id(name), name, 300, time.Now(), w.id(payment))
+		w.must(err)
+		if confirmed {
+			t.Errorf("%s got a spot", name)
+		}
+	}
+	card("eva", "pi_eva")
+	card("eva", "pi_eva")
+	expect("eva: No pudimos reservar tu cupo (owner)")
+	w.credit("eva", 300)
+	card("noa", "pi_noa")
+	expect("noa: Tu segundo pago quedó como saldo (owner)")
+	w.set("Grounds/"+w.match, map[string]interface{}{"status": "Canceled", "Players": "2", "GameTimestamp": at(true)})
+	card("eva", "pi_eva2")
+	expect("eva: No pudimos reservar tu cupo (owner)")
+	w.playing(2)
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"html/template"
 	"log"
@@ -104,6 +105,37 @@ func repaidEmail(passed bool) email {
 	}
 }
 
+// guestLeftEmail is for whoever paid a spot and passed it on, when the player
+// who took it leaves on time.
+func guestLeftEmail() email {
+	return email{
+		Subject: "Tu pago volvió como saldo",
+		Title:   "Tu pago volvió como saldo",
+		Lines: []string{"La persona que tomó el cupo que pasaste salió del partido.",
+			"Tu pago ya está en tu saldo de Yaf. Puedes usarlo en otro partido."},
+	}
+}
+
+// noSpotEmail is for a player whose payment arrived too late for a spot. The
+// reason comes from saveOrderToFirestore.
+func noSpotEmail(reason error) email {
+	e := email{
+		Subject: "No pudimos reservar tu cupo",
+		Title:   "No pudimos reservar tu cupo",
+	}
+	why := "Lo sentimos. El partido se llenó antes de que llegara tu pago."
+	switch {
+	case errors.Is(reason, errNotOpenToBook):
+		why = "Lo sentimos. El partido se canceló antes de que llegara tu pago."
+	case errors.Is(reason, errAlreadyBooked):
+		e.Subject = "Tu segundo pago quedó como saldo"
+		e.Title = e.Subject
+		why = "Ya tenías un cupo en este partido y lo mantienes."
+	}
+	e.Lines = []string{why, "Tu pago ya está en tu saldo de Yaf. Puedes usarlo en otro partido."}
+	return e
+}
+
 var emailPage = template.Must(template.New("email").Funcs(template.FuncMap{
 	"title": func() template.CSS {
 		return "font-family:Archivo,'Arial Black',Arial,sans-serif;font-weight:800;color:#0D2C3B"
@@ -133,6 +165,7 @@ var emailPage = template.Must(template.New("email").Funcs(template.FuncMap{
 {{with .FirstName}}<p style="margin:0 0 12px">Hola, {{.}}:</p>{{end}}
 {{range .Lines}}<p style="margin:0 0 12px">{{.}}</p>
 {{end}}
+{{- if or .When .Where}}
 <table {{table}} bgcolor="#BFE4EC" style="margin:20px 0 12px;background:#BFE4EC;border-radius:4px"><tr>
 {{- if eq .Spot "mine"}}{{with .Initial}}
 <td width="62" style="padding:14px 0 14px 14px">
@@ -144,6 +177,7 @@ var emailPage = template.Must(template.New("email").Funcs(template.FuncMap{
 {{- end}}
 <td style="padding:14px 16px;{{text}}"><strong>{{.When}}</strong><br>{{.Where}}</td>
 </tr></table>
+{{end -}}
 {{with .Link}}<table {{table}} style="margin:0 0 16px"><tr><td align="center" bgcolor="#C62A14" style="background:#C62A14;border-radius:4px"><a href="{{.}}" style="display:block;padding:16px;{{text}};font-weight:bold;color:#FFFFFF;text-decoration:none">Ver el partido en la app</a></td></tr></table>
 {{end}}{{with .Note}}<p style="margin:0 0 12px;font-size:14px;line-height:21px">{{.}}</p>
 {{end}}</td></tr>

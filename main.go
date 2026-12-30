@@ -425,6 +425,10 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 	// Sent after the commit: transactions can be retried, and an email failure
 	// must not undo a cancellation.
 	sendEmail(leftEmail(passed), customerEmail, customerName, body.MatchId, matchDate, matchLocation)
+	if passed {
+		name, email := userContact(ctx, moneyOwner(paymentData))
+		sendEmail(guestLeftEmail(), email, name, body.MatchId, matchDate, matchLocation)
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{
@@ -468,11 +472,13 @@ func saveOrderToFirestore(ctx context.Context, userId string, matchId string, em
 	matchRef := firestoreClient.Collection("Grounds").Doc(matchId)
 	balanceRef := firestoreClient.Collection("UserBalance").Doc(userId)
 	confirmed := false
+	var refused error // why this payment got no spot
 	var match map[string]interface{}
 	var due []*firestore.DocumentSnapshot
 
 	err := firestoreClient.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		confirmed = false
+		refused = nil
 		due = nil
 
 		_, err := tx.Get(recordRef)
@@ -487,16 +493,17 @@ func saveOrderToFirestore(ctx context.Context, userId string, matchId string, em
 		if err != nil && status.Code(err) != codes.NotFound {
 			return err
 		}
-		canceled := status.Code(err) == codes.NotFound || isCanceledMatch(matchDoc.Data())
-		if !canceled {
+		match = matchDoc.Data()
+		if status.Code(err) == codes.NotFound || isCanceledMatch(match) {
+			refused = errNotOpenToBook
+		} else {
 			bookings, err := tx.Documents(activeBookings(matchId)).GetAll()
 			if err != nil {
 				return err
 			}
 			// Two players can pay for the last spot at once.
-			match = matchDoc.Data()
-			canceled = checkSpot(match, bookings, userId) != nil
-			if !canceled {
+			refused = checkSpot(match, bookings, userId)
+			if refused == nil {
 				pending, err := tx.Documents(pendingCredit(matchId)).GetAll()
 				if err != nil {
 					return err
@@ -514,12 +521,12 @@ func saveOrderToFirestore(ctx context.Context, userId string, matchId string, em
 			"timestamp":       timestamp,
 			"paymentIntentID": paymentIntentID,
 			"isComfirmed":     true,
-			"isCanceled":      canceled,
+			"isCanceled":      refused != nil,
 		}); err != nil {
 			return err
 		}
 
-		if canceled {
+		if refused != nil {
 			return tx.Set(balanceRef, map[string]interface{}{
 				"userId":  userId,
 				"balance": firestore.Increment(amount),
@@ -530,6 +537,10 @@ func saveOrderToFirestore(ctx context.Context, userId string, matchId string, em
 	})
 	if err == nil {
 		noticeRepaid(ctx, match, due)
+		if refused != nil {
+			when, where := matchDetails(match)
+			sendEmail(noSpotEmail(refused), email, name, matchId, when, where)
+		}
 	}
 	return confirmed, err
 }
