@@ -23,7 +23,6 @@ import (
 	"cloud.google.com/go/firestore"
 	firebase "firebase.google.com/go/v4"
 	"firebase.google.com/go/v4/auth"
-	resend "github.com/resend/resend-go/v3"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -286,9 +285,7 @@ func handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 
 		// The booking is saved, so an email failure is only logged.
 		if confirmed {
-			if err := sendConfirmationEmail(customerName, customerEmail, matchDate, matchLocation); err != nil {
-				fmt.Println("Error sending email:", err)
-			}
+			sendEmail(confirmedEmail(), customerEmail, customerName, matchId, matchDate, matchLocation)
 		}
 	}
 
@@ -360,6 +357,8 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Somebody else paid this spot and passed it on, so the credit is theirs.
+	passed := moneyOwner(paymentData) != uid
 	now := time.Now()
 	if now.After(gameTimestamp.Add(-lateWindow)) {
 		if !body.AcceptLate {
@@ -377,8 +376,7 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 		if spotError(w, err) {
 			return
 		}
-		sendNotice(paymentData, matchData, "Saliste del partido",
-			"Tu cupo quedó libre. Si el partido se llena o se cancela, tu pago vuelve como saldo en la app. Si se juega sin llenarse, no se devuelve.")
+		sendNotice(leftLateEmail(passed), paymentData, matchData)
 		writeJSON(w, map[string]interface{}{"success": true, "credit": "pending"})
 		return
 	}
@@ -388,8 +386,7 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 	if customerEmail == "" {
 		customerName, customerEmail = userContact(ctx, uid)
 	}
-	matchDate, _ := matchData["Date"].(string)
-	matchLocation, _ := matchData["Address"].(string)
+	matchDate, matchLocation := matchDetails(matchData)
 
 	err = firestoreClient.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		// Re-read inside the transaction so a booking can only be credited once,
@@ -427,11 +424,7 @@ func handleRemoveFromMatch(w http.ResponseWriter, r *http.Request) {
 
 	// Sent after the commit: transactions can be retried, and an email failure
 	// must not undo a cancellation.
-	if customerEmail != "" {
-		if err := sendCancellationEmail(customerName, customerEmail, matchDate, matchLocation); err != nil {
-			fmt.Println("Can't send Cancellation Email", err)
-		}
-	}
+	sendEmail(leftEmail(passed), customerEmail, customerName, body.MatchId, matchDate, matchLocation)
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{
@@ -539,68 +532,4 @@ func saveOrderToFirestore(ctx context.Context, userId string, matchId string, em
 		noticeRepaid(ctx, match, due)
 	}
 	return confirmed, err
-}
-
-// emailSender is the "From" of every email. Set RESEND_FROM once a domain is
-// verified in Resend; the resend.dev address only works for testing.
-func emailSender() string {
-    if from := os.Getenv("RESEND_FROM"); from != "" {
-        return from
-    }
-    return "GolFinder <onboarding@resend.dev>"
-}
-
-func sendConfirmationEmail(name string, to string, date string, location string) error {
-	apiKey := os.Getenv("RESEND_API_KEY")
-	client := resend.NewClient(apiKey)
-
-	params := &resend.SendEmailRequest{
-		From:    emailSender(),
-		To:      []string{to},
-		Subject: "🎉 Tu partido ha sido confirmado",
-		Html: fmt.Sprintf(`
-			<h2>¡Hola %s!</h2>
-			<h2>¡Gracias por tu pago!</h2>
-			<p>Tu partido en <strong>GolFinder</strong> ha sido confirmado.</p>
-			<p><b>Fecha:</b> %s<br/>
-			<b>Lugar:</b> %s</p>
-			<p>¡Nos vemos en la cancha! ⚽</p>
-		`, name, date, location),
-	}
-
-	email, err := client.Emails.Send(params)
-	if err != nil {
-		return err
-	}
-
-	fmt.Println("Email sent! ID:", email.Id)
-	return nil
-}
-
-func sendCancellationEmail(name string, to string, date string, location string) error {
-	apiKey := os.Getenv("RESEND_API_KEY")
-	client := resend.NewClient(apiKey)
-
-	params := &resend.SendEmailRequest{
-		From:    emailSender(),
-		To:      []string{to},
-		Subject: "❌ Tu cancelación ha sido procesada",
-		Html: fmt.Sprintf(`
-			<h2>¡Hola %s!</h2>
-			<h2>Tu cancelación ha sido procesada</h2>
-			<p>Hemos cancelado tu participación en el partido de <strong>GolFinder</strong>.</p>
-			<p><b>Fecha:</b> %s<br/>
-			<b>Lugar:</b> %s</p>
-			<p>Te hemos reembolsado el monto correspondiente a tu saldo.</p>
-			<p>¡Esperamos verte en un próximo partido! ⚽</p>
-		`, name, date, location),
-	}
-
-	email, err := client.Emails.Send(params)
-	if err != nil {
-		return err
-	}
-
-	fmt.Println("Cancellation email sent! ID:", email.Id)
-	return nil
 }

@@ -202,11 +202,7 @@ func handlePayWithCredit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	noticeRepaid(ctx, match, due)
-	if email != "" {
-		when, where := matchDetails(match)
-		if err := sendConfirmationEmail(name, email, when, where); err != nil {
-			log.Printf("Error sending email: %v", err)
-		}
-	}
+	when, where := matchDetails(match)
+	sendEmail(confirmedEmail(), email, name, body.MatchId, when, where)
 	writeJSON(w, map[string]bool{"success": true})
 }
