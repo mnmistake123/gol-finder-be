@@ -25,7 +25,7 @@ func TestEmailTexts(t *testing.T) {
 		"2-tomaste-un-cupo": {claimedEmail(), "¡Yaf, juguemos! El cupo es tuyo",
 			[]string{"El cupo que te pasaron ya es tuyo y ya está pagado.", "es para quien pagó el cupo", "Ver el partido en la app"}, []string{"Tu pago", "tu pago"}},
 		"3-saliste-a-tiempo": {leftEmail(false), "Saliste del partido",
-			[]string{back}, []string{"Ver el partido", "te pasó"}},
+			[]string{back, "El partido que dejaste"}, []string{"Ver el partido", "te pasó", "próximo"}},
 		"4-saliste-a-tiempo-cupo-pasado": {leftEmail(true), "Saliste del partido",
 			[]string{"El pago volvió como saldo a quien te pasó el cupo."}, []string{"tu saldo"}},
 		"5-saliste-tarde": {leftLateEmail(false), "Saliste del partido y tu cupo quedó libre",
@@ -64,7 +64,10 @@ func TestEmailTexts(t *testing.T) {
 				t.Errorf("subject %q, want %q", test.email.Subject, test.subject)
 			}
 			text := html.UnescapeString(page)
-			for _, want := range append(test.says, "Hola, Ana:", "Sábado 2 de enero, 7:00\u00a0p.\u00a0m.", "Cancha La Floresta") {
+			if test.email.Match == "" {
+				t.Error("does not say which match it is")
+			}
+			for _, want := range append(test.says, test.email.Match+"</p>", "Hola, Ana:", "Sábado 2 de enero, 7:00\u00a0p.\u00a0m.", "Cancha La Floresta") {
 				if !strings.Contains(text, want) {
 					t.Errorf("does not say %q", want)
 				}

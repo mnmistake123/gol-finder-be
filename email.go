@@ -22,6 +22,7 @@ type email struct {
 	Subject string
 	Title   string
 	Lines   []string
+	Match   string // title of the box with the match, so nobody takes it for their next one
 	Spot    string // "mine" shows the player's sticker, "free" an empty space
 	Button  bool   // link to the match in the app
 	Note    string
@@ -32,6 +33,7 @@ func confirmedEmail() email {
 		Subject: "¡Yaf, juguemos! Tu cupo está reservado",
 		Title:   "¡Yaf, juguemos!",
 		Lines:   []string{"Tu pago está confirmado y tu cupo está reservado. ¡Nos vemos en la cancha!"},
+		Match:   "Tu partido",
 		Spot:    "mine",
 		Button:  true,
 		Note:    "¿No puedes ir? Pasa tu cupo a alguien desde la app. Si te sales hasta 24 horas antes, tu pago queda como saldo. Después, solo si el partido se llena o se cancela.",
@@ -44,6 +46,7 @@ func claimedEmail() email {
 		Subject: "¡Yaf, juguemos! El cupo es tuyo",
 		Title:   "¡Yaf, juguemos!",
 		Lines:   []string{"El cupo que te pasaron ya es tuyo y ya está pagado. ¡Nos vemos en la cancha!"},
+		Match:   "Tu partido",
 		Spot:    "mine",
 		Button:  true,
 		Note:    "¿No puedes ir? Pasa el cupo a alguien desde la app. Si te sales, el saldo que corresponda es para quien pagó el cupo.",
@@ -59,7 +62,8 @@ func leftEmail(passed bool) email {
 	return email{
 		Subject: "Saliste del partido",
 		Title:   "Saliste del partido",
-		Lines:   []string{credit, "¡Te esperamos en el próximo!"},
+		Lines:   []string{credit},
+		Match:   "El partido que dejaste",
 	}
 }
 
@@ -72,6 +76,7 @@ func leftLateEmail(passed bool) email {
 		Subject: "Saliste del partido y tu cupo quedó libre",
 		Title:   "Saliste del partido",
 		Lines:   []string{"Tu cupo quedó libre.", credit},
+		Match:   "El partido que dejaste",
 		Spot:    "free",
 		Button:  true,
 		Note:    "¿Al final sí puedes? Mientras haya cupo, puedes volver sin pagar otra vez.",
@@ -88,19 +93,23 @@ func takenEmail(paid bool) email {
 		Subject: "Tu cupo ya tiene dueño",
 		Title:   "Tu cupo ya tiene dueño",
 		Lines:   []string{"Alguien tomó el cupo que pasaste, así que ya no estás en el partido.", credit},
+		Match:   "El cupo que pasaste",
 	}
 }
 
 // repaidEmail is for whoever paid a spot that was left late and sold again.
 func repaidEmail(passed bool) email {
 	reason := "Otra persona pagó el cupo que dejaste libre."
+	match := "El partido que dejaste"
 	if passed {
+		match = "El cupo que pasaste"
 		reason = "El cupo que pasaste quedó libre y otra persona lo pagó."
 	}
 	return email{
 		Subject: "Tu pago volvió como saldo",
 		Title:   "Tu pago volvió como saldo",
 		Lines:   []string{reason, "Tu pago ya está en tu saldo de Yaf. Puedes usarlo en otro partido."},
+		Match:   match,
 	}
 }
 
@@ -112,6 +121,7 @@ func guestLeftEmail() email {
 		Title:   "Tu pago volvió como saldo",
 		Lines: []string{"La persona que tomó el cupo que pasaste salió del partido.",
 			"Tu pago ya está en tu saldo de Yaf. Puedes usarlo en otro partido."},
+		Match: "El cupo que pasaste",
 	}
 }
 
@@ -121,6 +131,7 @@ func noSpotEmail(reason error) email {
 	e := email{
 		Subject: "No pudimos reservar tu cupo",
 		Title:   "No pudimos reservar tu cupo",
+		Match:   "El partido que querías jugar",
 	}
 	why := "Lo sentimos. El partido se llenó antes de que llegara tu pago."
 	switch {
@@ -129,6 +140,7 @@ func noSpotEmail(reason error) email {
 	case errors.Is(reason, errAlreadyBooked):
 		e.Subject = "Tu segundo pago quedó como saldo"
 		e.Title = e.Subject
+		e.Match = "Tu partido"
 		why = "Ya tenías un cupo en este partido y lo mantienes."
 	}
 	e.Lines = []string{why, "Tu pago ya está en tu saldo de Yaf. Puedes usarlo en otro partido."}
@@ -165,7 +177,8 @@ var emailPage = template.Must(template.New("email").Funcs(template.FuncMap{
 {{range .Lines}}<p style="margin:0 0 12px">{{.}}</p>
 {{end}}
 {{- if or .When .Where}}
-<table {{table}} bgcolor="#BFE4EC" style="margin:20px 0 12px;background:#BFE4EC;border-radius:4px"><tr>
+<p style="margin:20px 0 6px;font-weight:bold">{{.Match}}</p>
+<table {{table}} bgcolor="#BFE4EC" style="margin:0 0 12px;background:#BFE4EC;border-radius:4px"><tr>
 {{- if eq .Spot "mine"}}{{with .Initial}}
 <td width="62" style="padding:14px 0 14px 14px">
 <table role="presentation" width="62" cellpadding="0" cellspacing="0" border="0"><tr><td height="72" align="center" bgcolor="#0D2C3B" style="background:#0D2C3B;border:5px solid #FFFFFF;border-radius:4px;font-size:30px;line-height:62px;{{title}};color:#FFFFFF">{{.}}</td></tr></table></td>
