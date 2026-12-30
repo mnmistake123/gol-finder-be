@@ -6,17 +6,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"html"
 	"log"
 	"net/http"
-	"os"
 	"sort"
 	"strings"
 	"time"
 
 	"cloud.google.com/go/firestore"
-	"github.com/resend/resend-go/v3"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -312,13 +308,9 @@ func handleClaimSpot(w http.ResponseWriter, r *http.Request) {
 
 	// The spot is saved, so an email failure is only logged.
 	when, where := matchDetails(match)
-	if email != "" {
-		if err := sendConfirmationEmail(html.EscapeString(name), email, when, html.EscapeString(where)); err != nil {
-			log.Printf("Error sending email: %v", err)
-		}
-	}
-	sendNotice(before, match, "Tu cupo ya tiene dueño",
-		"Otra persona tomó el cupo que pasaste, así que ya no estás en el partido.")
+	matchId, _ := before["matchId"].(string)
+	sendEmail(claimedEmail(), email, name, matchId, when, where)
+	sendNotice(takenEmail(moneyOwner(before) == before["userId"]), before, match)
 	writeJSON(w, map[string]bool{"success": true})
 }
 
@@ -370,31 +362,19 @@ func claimSpot(ctx context.Context, uid string, name string, email string, token
 func noticeRepaid(ctx context.Context, match map[string]interface{}, records []*firestore.DocumentSnapshot) {
 	for _, record := range records {
 		data := record.Data()
-		if payer, _ := data["paidBy"].(string); payer != "" {
+		payer, _ := data["paidBy"].(string)
+		if payer != "" {
 			data["displayName"], data["email"] = userContact(ctx, payer)
 		}
-		sendNotice(data, match, "Tu pago volvió como saldo",
-			"El partido se llenó, así que tu pago ya está en tu saldo de Yaf. Puedes usarlo en otro partido.")
+		sendNotice(repaidEmail(payer != ""), data, match)
 	}
 }
 
-// sendNotice emails the player of a booking about its match. The change is
-// already saved, so a failure is only logged.
-func sendNotice(record map[string]interface{}, match map[string]interface{}, subject string, message string) {
+// sendNotice emails the player of a booking about its match.
+func sendNotice(e email, record map[string]interface{}, match map[string]interface{}) {
 	to, _ := record["email"].(string)
-	if to == "" {
-		return
-	}
 	name, _ := record["displayName"].(string)
+	matchId, _ := record["matchId"].(string)
 	when, where := matchDetails(match)
-	_, err := resend.NewClient(os.Getenv("RESEND_API_KEY")).Emails.Send(&resend.SendEmailRequest{
-		From:    emailSender(),
-		To:      []string{to},
-		Subject: subject,
-		Html: fmt.Sprintf("<p>Hola %s,</p><p>%s</p><p><b>Fecha:</b> %s<br/><b>Lugar:</b> %s</p>",
-			html.EscapeString(name), message, html.EscapeString(when), html.EscapeString(where)),
-	})
-	if err != nil {
-		log.Printf("Error sending email: %v", err)
-	}
+	sendEmail(e, to, name, matchId, when, where)
 }

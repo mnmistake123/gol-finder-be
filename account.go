@@ -53,7 +53,9 @@ func matchDetails(match map[string]interface{}) (when string, where string) {
 		value, _ := match[key].(string)
 		return value
 	}
-	when = strings.TrimSpace(text("Date") + " " + text("Timing"))
+	if start, ok := match["GameTimestamp"].(time.Time); ok {
+		when = dateText(start)
+	}
 	where = strings.Trim(text("GroundName")+", "+text("Address"), ", ")
 	return when, where
 }
